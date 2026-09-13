@@ -1,0 +1,52 @@
+{
+    "api_url": "",
+    "default_room": "1-101",
+    "school_calendar": [
+        ["2026-01-24", "2026-02-26", "寒假"],
+        ["2026-07-11", "2026-08-27", "暑假"]
+    ],
+    "price_per_kwh": 0.58,
+    "monthly_budget": 150.0,
+    "auto_backup_days": 1,
+    "chart_type": "line",
+    "notify_enabled": true,
+    "minimize_to_tray": true,
+    "alert_rules": {
+        "low_power": {
+            "threshold": 20.0,
+            "message": "⚠️ 电量不足，请及时充值"
+        },
+        "high_consumption": {
+            "threshold": 15.0,
+            "message": "📈 今日用电量异常偏高"
+        },
+        "over_budget": {
+            "threshold_pct": 80.0,
+            "message": "💰 本月电费已使用 {pct}%，注意控制"
+        },
+        "prediction": {
+            "enabled": true,
+            "threshold_days": 3.0,
+            "message": "🔮 按当前用电速度，预计 {days} 天内用完电量"
+        }
+    },
+    "room_members": {
+        "1-101": 4
+    },
+    "theme_mode": "dark",
+    "auto_query_interval_hours": 0.0,
+    "notify_webhook": {
+        "type": "serverchan",
+        "enabled": false,
+        "key": ""
+    },
+    "notify_email": {
+        "enabled": false,
+        "smtp_host": "smtp.qq.com",
+        "smtp_port": 465,
+        "ssl": true,
+        "username": "you@example.com",
+        "password": "SMTP授权码（不是邮箱登录密码）",
+        "to_addrs": "you@example.com"
+    }
+}

@@ -1,0 +1,34 @@
+# 个人配置（含接口地址/房间号/授权码，一律不入库；首次使用复制 config.example.json）
+config.json
+
+# 本地工具配置
+.claude/
+.agents/
+
+# 运行时数据（用户数据，由程序自身管理，不入版本库）
+power_data.db
+power_data.json
+backup/
+auto_query.log
+auto_query.log.old
+auto_query_state.json
+error.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+
+# 导出物
+电费报表/
+export_*.csv
+report_*.xlsx
+report_*.html
