@@ -1,6 +1,7 @@
 """时间工具"""
 
 import datetime
+import functools
 from typing import Any, Optional
 
 from .constants import TIME_FORMAT_FULL, TIME_FORMAT_DATE
@@ -32,6 +33,12 @@ class TimeUtils:
             return None
         time_str = time_str.removesuffix("Z").replace("T", " ")
 
+        return TimeUtils._parse_string(time_str)
+
+    @staticmethod
+    @functools.lru_cache(maxsize=4096)
+    def _parse_string(time_str: str) -> Optional[datetime.datetime]:
+        """缓存历史记录时间解析；一次分析会在多个统计口径中反复使用同一时间。"""
         for fmt in (TIME_FORMAT_FULL, "%Y-%m-%d %H:%M",
                     "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", TIME_FORMAT_DATE):
             try:

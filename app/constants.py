@@ -1,11 +1,17 @@
 """全局常量：配置键、阈值、颜色、尺寸"""
 
-APP_TITLE = "⚡ 宿舍能源分析官 V12.0"
+import os
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.environ.get("DORM_POWER_DATA_DIR", PROJECT_DIR)
+
+APP_TITLE = "宿舍用电 · 校园电费"
 
 # ── 文件 ──
-CONFIG_FILE = "config.json"
-DATA_FILE = "power_data.json"
-BACKUP_DIR = "backup"
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+DATA_FILE = os.path.join(DATA_DIR, "power_data.json")
+BACKUP_DIR = os.path.join(DATA_DIR, "backup")
+QUERY_HISTORY_FILE = os.path.join(DATA_DIR, "query_history.json")
 
 # ── 时间格式 ──
 TIME_FORMAT_FULL = "%Y-%m-%d %H:%M:%S"
@@ -19,12 +25,11 @@ DEFAULT_API_URL = ""
 
 # ── 分析阈值 ──
 RECHARGE_THRESHOLD = 5.0          # 相邻记录差值超过该值视为充值
-ANALYSIS_HISTORY_LIMIT = 25       # 趋势图/分析使用的最近记录数
+COLOR_RISK_UNKNOWN = "#798794"
 CACHE_TIMEOUT_SECONDS = 300       # 分析结果缓存时长
 MIN_DATA_POINTS_FOR_PREDICTION = 10
 PREDICTION_HISTORY_LIMIT = 30
 PREDICTION_DAYS_AHEAD = 14
-FALLBACK_DAILY_KWH = 10.0         # 数据不足时的日均消耗假设值
 
 # ── 风险阈值与颜色 ──
 RISK_DAYS_DANGER = 3
@@ -49,7 +54,3 @@ PEAK_HOUR_START = 8
 PEAK_HOUR_END = 22
 
 # 配色统一由 theme.py 提供（深/浅两套），此处不再重复定义颜色常量
-
-# ── 卡片尺寸 ──
-W_CARD, H_CARD = 250, 130
-W_COMPACT, H_COMPACT = 150, 80

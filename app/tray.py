@@ -9,7 +9,6 @@ logger = logging.getLogger(__name__)
 
 try:
     import pystray
-    from PIL import Image, ImageDraw
     HAS_PYSTRAY = True
 except ImportError:
     pystray = None
@@ -17,13 +16,8 @@ except ImportError:
 
 
 def _make_icon_image():
-    """画一个 ⚡ 图标"""
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle([2, 2, 62, 62], radius=16, fill=(26, 26, 26, 235))
-    d.polygon([(35, 8), (52, 31), (37, 31), (37, 56), (20, 31), (34, 31)],
-              fill=(0, 210, 211, 255))
-    return img
+    from .ui.art import vector
+    return vector("brand","#64E8BE",32).copy()
 
 
 class TrayManager:
@@ -53,7 +47,12 @@ class TrayManager:
         )
         self.icon = pystray.Icon("power_analyzer", _make_icon_image(),
                                  self.status_text, menu)
-        self.icon.run_detached()
+        try:
+            self.icon.run_detached()
+        except Exception:
+            self.icon=None
+            logger.exception("无法启用托盘，窗口仍可使用")
+            return
         logger.info("托盘已启动")
 
     def update_status(self, text: str):
@@ -67,14 +66,14 @@ class TrayManager:
                 logger.debug("托盘状态更新失败: %s", e)
 
     def _show(self):
-        self.app.after(0, self.app.show_window)
+        self.app._post_to_ui(self.app.show_window)
 
     def _query(self):
         if self.on_query:
             threading.Thread(target=self.on_query, daemon=True).start()
 
     def _quit(self):
-        self.app.after(0, self.on_exit if self.on_exit else self.app.quit_app)
+        self.app._post_to_ui(self.on_exit if self.on_exit else self.app.quit_app)
 
     def stop(self):
         if self.icon:
@@ -108,12 +107,7 @@ class AutoQueryScheduler:
 
     def _tick(self):
         try:
-            ok, bal, msg = self.app.core.fetch_online()
-            logger.info("定时查询 %s: ok=%s %s", self.app.core.current_room, ok, msg)
-            try:
-                self.app.after(0, self.app.refresh_all)
-            except Exception:
-                pass          # 窗口可能已销毁，别让回调把定时器带崩
+            self.app._post_to_ui(self.app.run_fetch)
         except Exception as e:
             logger.warning("定时查询异常: %s", e)
         self._schedule()

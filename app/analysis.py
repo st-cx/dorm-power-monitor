@@ -3,6 +3,9 @@
 import calendar
 import datetime
 import logging
+from dataclasses import dataclass
+from itertools import groupby
+from operator import itemgetter
 from typing import Dict, List, Optional, Tuple
 
 from .constants import PEAK_HOUR_START, PEAK_HOUR_END, DEFAULT_PRICE_PER_KWH, \
@@ -81,7 +84,7 @@ def calendar_day_gap(prev_dt: datetime.datetime, curr_dt: datetime.datetime) -> 
     return (curr_dt.date() - prev_dt.date()).days
 
 
-def collect_consumption_spans(records: List[Dict], intervals: list) -> List[_Span]:
+def collect_consumption_spans(records: List[Dict], intervals: list, *, today=None) -> List[_Span]:
     """把记录切成"相邻观测日"跨度，过滤充值跳变与异常跳变，并逐日标注在住/假期。
 
     逐日标注（而不是只看跨度结束那天）很关键：一个跨度可能横跨假期与在校两段，
@@ -91,21 +94,16 @@ def collect_consumption_spans(records: List[Dict], intervals: list) -> List[_Spa
     结束于"今天"的跨度标记为 partial：这一天还没走完，拿它算"每日消耗"会系统性偏低
     （12 小时只用了 9 度，被当成一整天的 9 度）。
     """
-    daily = daily_last_balance(records)
-    days = sorted(daily.keys())
-    today = datetime.date.today()
+    today = today or datetime.date.today()
     spans: List[_Span] = []
-    for i in range(1, len(days)):
-        prev_dt, prev_bal = daily[days[i - 1]]
-        curr_dt, curr_bal = daily[days[i]]
+    for prev_dt, curr_dt, _balance, diff in consumption_intervals(records):
         gap = calendar_day_gap(prev_dt, curr_dt)
         if gap <= 0:
             continue
-        diff = prev_bal - curr_bal
-        if diff < -RECHARGE_THRESHOLD or diff > 100 * max(1, gap):
+        if diff > 100 * gap:
             continue                    # 充值跳变 / 异常大跳变不计
-        if diff <= 0:
-            continue                    # 无消耗（余额未降）
+        if diff < 0:
+            continue                    # 小额上调无法推断消耗
         partial = curr_dt.date() == today
         if partial:
             # 当天还没走完：把已观测时长内的消耗折算成"整天的等效消耗"，
@@ -126,7 +124,7 @@ def collect_consumption_spans(records: List[Dict], intervals: list) -> List[_Spa
     return spans
 
 
-def rate_estimate(records: List[Dict], intervals: list) -> Dict[str, Optional[float]]:
+def rate_estimate(records: List[Dict], intervals: list, *, max_gap=None, today=None) -> Dict[str, Optional[float]]:
     """用电速率估计（含证据量），供 UI 判断这个数字是否可信
 
     - occupied_avg  ：在住日均，优先采信 ≤7 天的跨度
@@ -134,7 +132,9 @@ def rate_estimate(records: List[Dict], intervals: list) -> Dict[str, Optional[fl
     - unoccupied_avg：空置基线（即"待机功耗"），只取基本全在假期的跨度
     未走完的当天已按已观测时长折算，不会把半天当成一整天。
     """
-    spans = collect_consumption_spans(records, intervals)
+    spans = collect_consumption_spans(records, intervals, today=today)
+    if max_gap is not None:
+        spans = [s for s in spans if s.gap <= max_gap]
     short = [s for s in spans if s.gap <= MAX_OCCUPIED_RATE_SPAN_DAYS]
     occ_spans = short if len(short) >= MIN_SHORT_SPANS else spans
 
@@ -196,12 +196,50 @@ def daily_last_balance(records: List[Dict]) -> Dict[str, Tuple[datetime.datetime
     return daily
 
 
+@dataclass(frozen=True)
+class Observations:
+    """A per-analysis snapshot. Reuse the expensive daily grouping across metrics."""
+    intervals: tuple
+
+    @classmethod
+    def from_records(cls, records):
+        return cls(tuple(consumption_intervals(records)))
+
+
+def consumption_intervals(records):
+    """Yield (previous day-end, day-end, closing balance, observed use).
+
+    A top-up only reveals its net increase. Keep the measured drops around it.
+    The first observed date supplies the opening balance for the next interval.
+    """
+    if isinstance(records, Observations):
+        yield from records.intervals
+        return
+    points = sorted(((dt, float(r["balance"])) for r in records
+                     if (dt := TimeUtils.parse_flexible_time(r.get("time")))),
+                    key=itemgetter(0))
+    previous_close = None
+    previous_balance = None
+    for _, points_in_day in groupby(points, key=lambda point: point[0].date()):
+        topups = 0.0
+        for point in points_in_day:
+            timestamp, balance = point
+            if previous_balance is not None:
+                increase = balance - previous_balance
+                if increase > RECHARGE_THRESHOLD:
+                    topups += increase
+            previous_balance = balance
+        if previous_close is not None:
+            start, opening = previous_close
+            used = opening - balance + topups
+            if not (topups and used <= 1e-8):
+                yield start, timestamp, balance, used
+        previous_close = timestamp, balance
+
+
 def daily_consumption(records: List[Dict]) -> List[Tuple[str, datetime.datetime, float]]:
-    """相邻日消耗序列: [(日期, dt, 消耗度数)]；充值导致的上升为负值，由调用方决定过滤策略"""
-    daily = daily_last_balance(records)
-    days = sorted(daily.keys())
-    return [(days[i], daily[days[i]][0], daily[days[i - 1]][1] - daily[days[i]][1])
-            for i in range(1, len(days))]
+    return [(end.date().isoformat(), end, used)
+            for _, end, _, used in consumption_intervals(records)]
 
 
 class CostCalculator:
@@ -213,33 +251,35 @@ class CostCalculator:
 
     @staticmethod
     def monthly_summary(records: list, price: float, months: int = 3) -> list:
-        """近 N 个月电费汇总（按自然月）"""
+        """总量归入结束月；相邻日平均只使用有相邻基线的已结束日。"""
         today = datetime.date.today()
-        month_keys = []
-        for i in range(months):
-            m = today.month - 1 - i
-            year = today.year + m // 12
-            month_keys.append(f"{year}-{m % 12 + 1:02d}")
-        monthly = {mk: {"consumed": 0.0, "cost": 0.0} for mk in month_keys}
-
-        for date_key, _dt, diff in daily_consumption(records):
-            if diff <= 0:
+        by_month = {}
+        for start, end, _, used in consumption_intervals(records):
+            if used < 0 or end.date() > today:
                 continue
-            mk = date_key[:7]
-            if mk in monthly:
-                monthly[mk]["consumed"] += diff
-                monthly[mk]["cost"] += diff * price
+            key = end.strftime("%Y-%m")
+            by_month.setdefault(key, []).append((start.date(), end.date(), used))
 
         result = []
-        for mk in sorted(monthly.keys(), reverse=True):
-            d = monthly[mk]
-            year, month = int(mk[:4]), int(mk[5:7])
-            days_in_month = calendar.monthrange(year, month)[1]
+        for offset in range(months):
+            index = today.year * 12 + today.month - 1 - offset
+            year, month = index // 12, index % 12 + 1
+            key = f"{year:04d}-{month:02d}"
+            spans = by_month.get(key, [])
+            observed = [used for start, end, used in spans
+                        if (end - start).days == 1 and end < today]
+            total = sum(item[2] for item in spans)
+            complete = len(observed) == calendar.monthrange(year, month)[1]
             result.append({
-                "month": mk,
-                "consumed_kwh": round(d["consumed"], 2),
-                "cost": round(d["cost"], 2),
-                "avg_daily": round(d["consumed"] / days_in_month, 2),
+                "month": key, "consumed_kwh": round(total, 2),
+                "cost": round(total * price, 2),
+                "avg_daily": round(sum(observed) / len(observed), 2) if observed else None,
+                "observed_days": len(spans), "days_in_average": len(observed),
+                "is_complete": complete,
+                "coverage_note": f"相邻观测 {len(observed)} 天",
+                "baseline_date": spans[0][0].isoformat() if spans else None,
+                "first_observed_date": spans[0][1].isoformat() if spans else None,
+                "last_observed_date": spans[-1][1].isoformat() if spans else None,
             })
         return result
 
@@ -249,23 +289,20 @@ class ConsumptionAnalyzer:
 
     @staticmethod
     def daily_breakdown(records: list, days: int = 14) -> list:
-        """近 N 天每日消耗明细（充值日不产生数据点）"""
-        daily = daily_last_balance(records)
-        result = []
-        for date_key, _dt, consumed in daily_consumption(records):
-            if consumed < 0:
-                continue
-            result.append({
-                "date": date_key,
-                "consumed": round(consumed, 2),
-                "balance_end": round(daily[date_key][1], 2),
-            })
-        return result[-days:]
+        """每日消耗明细；days=0 返回全部，正数按日历范围过滤。"""
+        cutoff = datetime.date.today() - datetime.timedelta(days=days - 1) if days > 0 else None
+        return [{"date": end.date().isoformat(), "consumed": round(used, 2),
+                 "balance_end": round(balance, 2), "span_days": (end.date() - start.date()).days,
+                 "elapsed_days": (end - start).total_seconds() / 86400,
+                 "start_date": start.date().isoformat()}
+                for start, end, balance, used in consumption_intervals(records)
+                if used >= 0 and (not cutoff or end.date() >= cutoff)]
 
     @staticmethod
     def peak_vs_offpeak(records: list) -> dict:
         """白天/夜间用电对比（按白天小时数比例分摊每日消耗）"""
-        empty = {"peak_avg": 0, "offpeak_avg": 0, "ratio": "N/A", "total_days": 0}
+        empty = {"peak_avg": 0, "offpeak_avg": 0, "ratio": "N/A", "total_days": 0,
+                 "estimated": True, "method": "按白天时长比例估算，非分时段实测"}
         seq = [(d, c) for d, _dt, c in daily_consumption(records) if c >= 0]
         if len(seq) < 1:
             return empty
@@ -278,31 +315,25 @@ class ConsumptionAnalyzer:
         offpeak_avg = round(offpeak_total / valid_days, 2)
         ratio = f"{peak_avg / offpeak_avg:.1f}:1" if offpeak_avg > 0 else "N/A"
         return {"peak_avg": peak_avg, "offpeak_avg": offpeak_avg,
-                "ratio": ratio, "total_days": valid_days}
+                "ratio": ratio, "total_days": valid_days, "estimated": True,
+                "method": "按白天时长比例估算，非分时段实测"}
 
     @staticmethod
-    def week_over_week(records: list) -> dict:
-        """本周 vs 上周消耗对比"""
-        now = datetime.datetime.now()
-        this_week_start = (now - datetime.timedelta(days=now.weekday())).replace(
-            hour=0, minute=0, second=0)
-        last_week_start = this_week_start - datetime.timedelta(days=7)
-        last_week_end = this_week_start - datetime.timedelta(seconds=1)
-
-        this_week = last_week = 0.0
-        for _d, dt, consumed in daily_consumption(records):
-            consumed = max(0.0, consumed)
-            if dt >= this_week_start:
-                this_week += consumed
-            elif last_week_start <= dt <= last_week_end:
-                last_week += consumed
-        change_pct = (round((this_week - last_week) / last_week * 100, 1)
-                      if last_week > 0 else None)
-        trend = ("up" if change_pct and change_pct > 0
-                 else "down" if change_pct else "flat")
-        return {"this_week": round(this_week, 2),
-                "last_week": round(last_week, 2),
-                "change_pct": change_pct, "trend": trend}
+    def week_over_week(records: list, today=None) -> dict:
+        """最近两个已结束的七天窗口；要求每天各有一段相邻观测。"""
+        today = today or datetime.date.today()
+        valid = {end.date(): used for start, end, _, used in consumption_intervals(records)
+                 if (end.date() - start.date()).days == 1 and used >= 0}
+        def week(offset):
+            return [valid.get(today - datetime.timedelta(days=offset + i))
+                    for i in range(1, 8)]
+        current, previous = week(0), week(7)
+        a, b = (sum(v for v in values if v is not None) for values in (current, previous))
+        comparable = None not in current and None not in previous and b > 0
+        change = round((a - b) / b * 100, 1) if comparable else None
+        return {"this_week": round(a, 2), "last_week": round(b, 2),
+                "change_pct": change, "trend": "up" if change and change > 0 else
+                "down" if change and change < 0 else "flat"}
 
 
 def export_excel(room_id: str, records: list, output_path: str,
@@ -342,7 +373,7 @@ def export_excel(room_id: str, records: list, output_path: str,
     ws["A2"].font = Font(name="微软雅黑", size=9, color="888888")
     ws["A2"].alignment = Alignment(horizontal="center")
 
-    headers = ["日期时间", "余额(度)", "消耗(度)", "金额(元)", "是否充值",
+    headers = ["日期时间", "余额(度)", "净变动(度)", "净变动金额(元)", "余额上升",
                "数据来源", "时间来源", "查询状态"]
     for col, h in enumerate(headers, 1):
         cell = ws.cell(row=4, column=col, value=h)
@@ -353,11 +384,11 @@ def export_excel(room_id: str, records: list, output_path: str,
     prev_balance = None
     for rec in records:
         bal = float(rec.get("balance", 0))
-        consumed = max(0.0, prev_balance - bal) if prev_balance is not None else 0
-        cost = round(consumed * price_per_kwh, 2)
+        consumed = prev_balance - bal if prev_balance is not None else 0
+        cost = round(consumed * price_per_kwh, 2) if prev_balance is not None else 0
         prev_balance = bal
         vals = [rec.get("time", ""), bal, round(consumed, 2), cost,
-                "是" if rec.get("is_recharge") else "否",
+                "是" if rec.get("is_recharge") or consumed < 0 else "否",
                 rec.get("source", ""), rec.get("time_source", ""),
                 rec.get("query_status", "")]
         for col, v in enumerate(vals, 1):
@@ -369,11 +400,11 @@ def export_excel(room_id: str, records: list, output_path: str,
         ws.column_dimensions[get_column_letter(i)].width = w
 
     row += 1
-    total_consumed = sum(max(0.0, float(records[i - 1]["balance"]) - float(records[i]["balance"]))
-                         for i in range(1, len(records)))
+    total_consumed = sum(consumed for _day, _dt, consumed in daily_consumption(records)
+                         if consumed >= 0)
     total_cost = round(total_consumed * price_per_kwh, 2)
     ws.merge_cells(f"A{row}:B{row}")
-    ws.cell(row=row, column=1, value="合计").font = Font(name="微软雅黑", bold=True, size=11)
+    ws.cell(row=row, column=1, value="可观测消耗合计").font = Font(name="微软雅黑", bold=True, size=11)
     ws.cell(row=row, column=3, value=round(total_consumed, 2)).font = Font(name="微软雅黑", bold=True, size=11)
     ws.cell(row=row, column=4, value=total_cost).font = Font(name="微软雅黑", bold=True, size=11)
     ws.freeze_panes = "A5"
@@ -382,10 +413,12 @@ def export_excel(room_id: str, records: list, output_path: str,
         ws2 = wb.create_sheet("消耗趋势")
         ws2.cell(row=1, column=1, value="日期").font = Font(bold=True)
         ws2.cell(row=1, column=2, value="消耗(度)").font = Font(bold=True)
+        ws2.cell(row=1, column=3, value="说明").font = Font(bold=True)
         r = 2
         for _d, dt, consumed in daily_consumption(records):
             ws2.cell(row=r, column=1, value=dt.strftime("%Y-%m-%d"))
             ws2.cell(row=r, column=2, value=round(max(0.0, consumed), 2))
+            ws2.cell(row=r, column=3, value="按日末余额及充值跳升估算，未观测区间内消耗不可还原")
             r += 1
         if r > 3:
             chart = LineChart()

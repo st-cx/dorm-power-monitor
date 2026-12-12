@@ -97,7 +97,8 @@ class TestAnalyze(CoreTestBase):
         result = PowerCore().analyze(use_cache=False)
 
         self.assertAlmostEqual(result.current, 50.0, places=2)
-        self.assertEqual(result.daily_avg, 10.0)         # FALLBACK_DAILY_KWH
+        self.assertIsNone(result.daily_avg)
+        self.assertIsNone(result.days_left)
         self.assertIn("数据不足", result.prediction_confidence_note)
 
     def test_analyze_without_data_returns_none(self):
@@ -122,8 +123,18 @@ class TestAnalyze(CoreTestBase):
         first = core.analyze()
         self.assertIs(core.analyze(), first)             # 命中缓存
         self.store.add_record("1-101", 1.0, time_str="2026-09-10 23:59:00")
-        core._cache.clear()                              # 模拟数据变化后清缓存
+        core._reload_data()
         self.assertIsNot(core.analyze(), first)
+
+    def test_overview_keeps_cache_when_data_is_unchanged(self):
+        """概览只读不应让下一次主分析重复执行重型预测。"""
+        self.seed_daily(days=12)
+        core = PowerCore()
+        first = core.analyze()
+
+        core.get_room_overview()
+
+        self.assertIs(core.analyze(), first)
 
 
 class TestFetchOnline(CoreTestBase):
@@ -150,6 +161,14 @@ class TestFetchOnline(CoreTestBase):
         self.assertEqual(msg, "请求超时")
         self.assertEqual(core.last_query_info["status"], "fetch_failed")
         self.assertEqual(self.store.get_room_data("1-101"), [])
+
+    def test_query_history_stays_in_the_store_data_directory(self):
+        core = PowerCore()
+        core.api_client = FakeClient(balance=95.5)
+        with mock.patch("app.query_history.append_history") as history:
+            core.fetch_online()
+        history_path = history.call_args[0][1]
+        self.assertEqual(os.path.dirname(history_path), self.tmp)
 
     def test_low_balance_triggers_notification(self):
         self.store.add_room("1-101")

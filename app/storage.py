@@ -1,12 +1,16 @@
 """配置与数据存储：JSON 为可读镜像，SQLite 为主存储，写入走增量 SQL"""
 
+import copy
 import datetime
 import json
 import logging
+import math
 import os
 import shutil
 import sqlite3
-import threading
+import tempfile
+from .file_lock import StoreLock
+from . import snapshots
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,6 +21,29 @@ from .constants import CONFIG_FILE, DATA_FILE, BACKUP_DIR, DEFAULT_API_URL, \
 from .timeutils import TimeUtils
 
 logger = logging.getLogger(__name__)
+
+
+def write_json_atomic(path: str, payload: Any, *, indent: int = 4,
+                      _replace=os.replace) -> None:
+    """在目标文件同目录写临时文件，再原子替换，避免中断时留下半截 JSON。"""
+    target = os.path.abspath(path)
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(target)}.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=indent, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _replace(temp_path, target)
+        temp_path = ""
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 # 完整默认配置：配置文件缺失或损坏时，程序仍按这套默认值正常工作
 DEFAULT_CONFIG = {
@@ -62,17 +89,16 @@ class ConfigManager:
                 self._config = self._deep_merge(base, json.load(f))
         except FileNotFoundError:
             logger.info("配置文件不存在，使用默认配置")
-            self._config = dict(base)
+            self._config = copy.deepcopy(base)
         except json.JSONDecodeError as e:
             logger.error("配置文件解析失败: %s，使用默认配置", e)
-            self._config = dict(base)
+            self._config = copy.deepcopy(base)
         return self._config
 
     def save(self, config: Dict) -> bool:
         try:
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=4, ensure_ascii=False)
-            self._config = dict(config)
+            write_json_atomic(self.config_file, config)
+            self._config = copy.deepcopy(config)
             return True
         except OSError as e:
             logger.error("保存配置失败: %s", e)
@@ -91,12 +117,12 @@ class ConfigManager:
 
     @staticmethod
     def _deep_merge(base: Dict, update: Dict) -> Dict:
-        result = dict(base)
+        result = copy.deepcopy(base)
         for key, value in update.items():
             if key in result and isinstance(result[key], dict) and isinstance(value, dict):
                 result[key] = ConfigManager._deep_merge(result[key], value)
             else:
-                result[key] = value
+                result[key] = copy.deepcopy(value)
         return result
 
 
@@ -119,28 +145,50 @@ class DataManager:
                            time_source=?, fetched_at=?, query_status=?
         WHERE id=?"""
 
-    def __init__(self, data_file: str = DATA_FILE):
+    def __init__(self, data_file: str = DATA_FILE, config_file: str = CONFIG_FILE):
         self.data_file = data_file
+        self.config_file = config_file
         self.db_file = os.path.splitext(data_file)[0] + ".db"
         self._data: Dict[str, List[Dict[str, Any]]] = {}
         self._loaded = False
         self._load_failed = False
-        self._lock = threading.RLock()
+        self._lock = StoreLock(self.db_file + ".lock")
         self._last_write_fingerprint: Dict[str, Tuple[Any, datetime.datetime]] = {}
         self._recharges: Dict[str, List[Dict[str, Any]]] = {}
         self._tables_ready = False
         self._db_fp: Optional[tuple] = None   # 数据库内容指纹，用于跳过无效重读
+        self._revision = 0                    # 内容版本：供分析层精确失效缓存
+
+    @property
+    def revision(self) -> int:
+        """当前内存内容版本；只在数据实际加载或变更后递增。"""
+        return self._revision
+
+    def _mark_changed(self):
+        self._revision += 1
 
     # ── SQLite 基础设施 ──
     def _connect_db(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_file)
-        conn.row_factory = sqlite3.Row
-        if not self._tables_ready:
-            self._tables_ready = True
-            self._create_tables(conn)
-        return conn
+        try:
+            conn = sqlite3.connect(self.db_file, timeout=10.0)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=10000")
+                if not self._tables_ready:
+                    self._create_tables(conn)
+                    self._tables_ready = True
+                return conn
+            except Exception:
+                conn.close()
+                raise
+        except sqlite3.Error:
+            self._tables_ready = False
+            raise
 
     def _create_tables(self, conn: sqlite3.Connection):
+        # GUI 与计划任务可能同时读写；WAL 允许读操作不被短写事务阻塞。
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("""CREATE TABLE IF NOT EXISTS rooms (
             room_id TEXT PRIMARY KEY, created_at TEXT NOT NULL)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS records (
@@ -157,43 +205,36 @@ class DataManager:
             time TEXT NOT NULL,
             amount_kwh REAL NOT NULL,
             note TEXT DEFAULT '')""")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(recharges)")}
+        if "amount_yuan" not in columns:
+            conn.execute("ALTER TABLE recharges ADD COLUMN amount_yuan REAL")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_records_room_time "
                      "ON records(room_id, time)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_recharges_room "
                      "ON recharges(room_id, time)")
         conn.commit()
 
-    @staticmethod
-    def _row_to_record(row: sqlite3.Row) -> Dict[str, Any]:
-        return {
-            "id": row["id"],
-            "time": row["time"],
-            "balance": float(row["balance"]),
-            "is_recharge": bool(row["is_recharge"]),
-            "source": row["source"] or "legacy",
-            "time_source": row["time_source"] or "unknown",
-            "fetched_at": row["fetched_at"] or "",
-            "query_status": row["query_status"] or "",
-        }
+    _row_to_record=staticmethod(snapshots.row_to_record)
 
     def _db_counts(self) -> int:
         conn = self._connect_db()
         try:
-            return int(conn.execute("SELECT COUNT(1) FROM records").fetchone()[0])
+            return conn.execute("SELECT EXISTS(SELECT 1 FROM rooms) OR EXISTS(SELECT 1 FROM records) OR EXISTS(SELECT 1 FROM recharges)").fetchone()[0]
         finally:
             conn.close()
 
     def _db_fingerprint(self) -> tuple:
-        """轻量指纹（计数/最大id/最大时间），检测本进程外的写入"""
+        """检测外部写入，包含时间和行数不变的余额更正"""
         conn = self._connect_db()
         try:
             r = conn.execute(
                 "SELECT COUNT(1), COALESCE(MAX(id), 0), COALESCE(MAX(time), ''),"
-                "       COALESCE(MAX(fetched_at), '') FROM records").fetchone()
-            h = conn.execute(
-                "SELECT COUNT(1), COALESCE(MAX(id), 0) FROM recharges").fetchone()
-            n = conn.execute("SELECT COUNT(1) FROM rooms").fetchone()
-            return (int(r[0]), int(r[1]), r[2], r[3], int(h[0]), int(h[1]), int(n[0]))
+                "       COALESCE(MAX(fetched_at), ''), TOTAL(balance), TOTAL(id * balance) FROM records").fetchone()
+            h = tuple(tuple(row) for row in conn.execute(
+                "SELECT id, room_id, time, amount_kwh, amount_yuan, note "
+                "FROM recharges ORDER BY id"))
+            rooms = tuple(row[0] for row in conn.execute("SELECT room_id FROM rooms ORDER BY room_id"))
+            return (tuple(r), h, rooms)
         finally:
             conn.close()
 
@@ -219,10 +260,10 @@ class DataManager:
                      for r in records])
             for room_id, items in self._recharges.items():
                 cur.executemany(
-                    "INSERT INTO recharges(room_id, time, amount_kwh, note) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT INTO recharges(room_id, time, amount_kwh, note, amount_yuan) "
+                    "VALUES (?, ?, ?, ?, ?)",
                     [(room_id, x.get("time", now), float(x.get("amount_kwh", 0)),
-                      x.get("note", "")) for x in items])
+                      x.get("note", ""), x.get("amount_yuan")) for x in items])
             conn.commit()
         finally:
             conn.close()
@@ -230,14 +271,15 @@ class DataManager:
     # ── 加载 ──
     def load(self) -> Dict:
         """从 SQLite 加载全部数据；DB 为空时从 JSON 迁移"""
-        with self._lock:
+        with self._lock.hold():
             try:
                 self._migrate_json_if_needed()
                 self._data = self._sync_from_db()
-                self._dedupe_and_sort()
+                self._last_write_fingerprint.clear()
                 self._loaded = True
                 self._load_failed = False
                 self._db_fp = self._db_fingerprint()
+                self._mark_changed()
                 logger.info("数据加载完成，共 %d 个房间", len(self._data))
                 return self._data
             except Exception as e:
@@ -250,7 +292,7 @@ class DataManager:
     def load_if_stale(self) -> Dict:
         """仅当数据库内容指纹变化（含外部进程写入）时才全量重载，
         否则直接复用内存数据，避免一次 UI 刷新触发多次全量读库"""
-        with self._lock:
+        with self._lock.hold():
             if self._loaded and not self._load_failed and self._db_fp is not None:
                 try:
                     fp = self._db_fingerprint()
@@ -270,7 +312,7 @@ class DataManager:
 
     def has_external_changes(self) -> bool:
         """数据库是否被本进程之外的写入改动（后台任务每 2 小时写一次，界面靠它感知）"""
-        with self._lock:
+        with self._lock.hold():
             if not self._loaded or self._db_fp is None:
                 return True
             try:
@@ -291,12 +333,12 @@ class DataManager:
             for row in cur.fetchall():
                 data.setdefault(row["room_id"], []).append(self._row_to_record(row))
             self._recharges = {}
-            cur.execute("SELECT room_id, time, amount_kwh, note "
+            cur.execute("SELECT room_id, time, amount_kwh, note, amount_yuan "
                         "FROM recharges ORDER BY room_id, time")
             for row in cur.fetchall():
                 self._recharges.setdefault(row["room_id"], []).append({
                     "time": row["time"], "amount_kwh": float(row["amount_kwh"]),
-                    "note": row["note"] or ""})
+                    "note": row["note"] or "", "amount_yuan": row["amount_yuan"]})
             return data
         finally:
             conn.close()
@@ -310,40 +352,14 @@ class DataManager:
         try:
             with open(self.data_file, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-            if isinstance(raw, dict):
-                self._recharges = raw.pop("recharges", {}) or {}
-                self._data = raw
-                self._write_all_to_db()
-                logger.info("已从 JSON 迁移 %d 条数据到 SQLite",
-                            sum(len(v) for v in raw.values()))
-        except (OSError, ValueError) as e:
-            logger.warning("JSON 迁移失败: %s", e)
-
-    def _dedupe_and_sort(self):
-        """按时间排序；相邻同余额记录合并为一条（仅时间推进）"""
-        changed = False
-        for room_id, records in self._data.items():
-            if len(records) < 2:
-                continue
-            original = list(records)
-            sorted_data = sorted(records, key=lambda x: x["time"])
-            clean = [sorted_data[0]]
-            for curr in sorted_data[1:]:
-                last = clean[-1]
-                if abs(curr["balance"] - last["balance"]) < 0.01:
-                    if curr["time"] > last["time"]:
-                        for k in ("time", "source", "time_source",
-                                  "fetched_at", "query_status"):
-                            if k in curr:
-                                last[k] = curr[k]
-                    continue
-                clean.append(curr)
-            if len(clean) != len(original) or sorted_data != original:
-                self._data[room_id] = clean
-                changed = True
-        if changed:
+            if not isinstance(raw, dict):
+                raise ValueError("JSON 根节点必须是对象")
+            self._data, self._recharges = self._validated_snapshot(raw)
             self._write_all_to_db()
-            self._write_json()
+            logger.info("已从 JSON 迁移 %d 条数据到 SQLite",
+                        sum(len(v) for k, v in raw.items() if k != "recharges"))
+        except (OSError, ValueError) as e:
+            raise ValueError("已有 JSON 数据无法读取，已停止迁移") from e
 
     # ── 持久化 ──
     def _write_json(self) -> bool:
@@ -354,8 +370,7 @@ class DataManager:
                 for room, records in self._data.items()
             }
             payload["recharges"] = self._recharges
-            with open(self.data_file, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=4, ensure_ascii=False)
+            write_json_atomic(self.data_file, payload)
             return True
         except OSError as e:
             logger.error("写入 JSON 失败: %s", e)
@@ -363,7 +378,8 @@ class DataManager:
 
     def save(self) -> bool:
         """写 JSON 镜像（SQLite 已由各写入方法增量维护）"""
-        with self._lock:
+        with self._lock.hold():
+            self.load_if_stale()
             if self._load_failed:
                 logger.error("拒绝保存：上次加载失败，为防止覆盖现有数据已中止写入")
                 return False
@@ -406,17 +422,15 @@ class DataManager:
         return sorted(self._data.keys())
 
     def add_room(self, room_id: str) -> Tuple[bool, str]:
-        with self._lock:
+        with self._lock.hold():
+            self.load_if_stale()
             room_id = room_id.strip()
             if not room_id:
                 return False, "房间号不能为空"
-            if not self._loaded:
-                self.load()
             if self._load_failed:
                 return False, "数据加载失败，无法新增房间"
             if room_id in self._data:
                 return False, "房间已存在"
-            self._data[room_id] = []
             try:
                 conn = self._connect_db()
                 try:
@@ -427,20 +441,21 @@ class DataManager:
             except sqlite3.Error as e:
                 logger.error("新增房间写库失败: %s", e)
                 return False, "新增房间失败（数据库错误）"
+            self._data[room_id] = []
             self._note_db_written()
+            self._mark_changed()
             return (True, "已新增房间") if self._write_json() else (False, "新增房间失败（写入失败）")
 
     def delete_room(self, room_id: str) -> Tuple[bool, str]:
-        with self._lock:
-            if not self._loaded:
-                self.load()
+        with self._lock.hold():
+            self.load_if_stale()
             if room_id not in self._data:
                 return False, "房间不存在"
-            del self._data[room_id]
             try:
                 conn = self._connect_db()
                 try:
                     conn.execute("DELETE FROM records WHERE room_id=?", (room_id,))
+                    conn.execute("DELETE FROM recharges WHERE room_id=?", (room_id,))
                     conn.execute("DELETE FROM rooms WHERE room_id=?", (room_id,))
                     conn.commit()
                 finally:
@@ -448,7 +463,10 @@ class DataManager:
             except sqlite3.Error as e:
                 logger.error("删除房间写库失败: %s", e)
                 return False, "删除房间失败（数据库错误）"
+            del self._data[room_id]
+            self._recharges.pop(room_id, None)
             self._note_db_written()
+            self._mark_changed()
             return (True, "已删除房间") if self._write_json() else (False, "删除房间失败（写入失败）")
 
     def get_room_data(self, room_id: str) -> List[Dict]:
@@ -457,14 +475,14 @@ class DataManager:
         return self._data.get(room_id, [])
 
     def add_records_batch(self, room_id: str, records: List[Dict]) -> int:
-        with self._lock:
-            if not self._loaded:
-                self.load()
-            if room_id not in self._data:
-                self._data[room_id] = []
-            existing = self._data[room_id]
+        with self._lock.hold():
+            self.load_if_stale()
+            if self._load_failed:
+                return 0
+            room_added = room_id not in self._data
+            existing = self._data.get(room_id, [])
             fingerprints = {(r["time"], r["balance"]) for r in existing}
-            added = 0
+            pending = []
             conn = self._connect_db()
             try:
                 conn.execute(self._INSERT_ROOM, (room_id, TimeUtils.now_str()))
@@ -483,17 +501,20 @@ class DataManager:
                         1 if rec["is_recharge"] else 0, rec["source"],
                         rec["time_source"], rec["fetched_at"], rec["query_status"]))
                     rec["id"] = int(cur.lastrowid)
-                    existing.append(rec)
+                    pending.append(rec)
                     fingerprints.add(fp)
-                    added += 1
                 conn.commit()
             finally:
                 conn.close()
-            if added:
+            if room_added:
+                self._data[room_id] = existing
+            if pending or room_added:
+                existing.extend(pending)
                 existing.sort(key=lambda x: x["time"])
                 self._note_db_written()
+                self._mark_changed()
                 self._write_json()
-            return added
+            return len(pending)
 
     def add_record(self, room_id: str, balance: float,
                    time_str: Optional[str] = None, is_recharge: bool = False,
@@ -501,9 +522,8 @@ class DataManager:
                    query_status: Optional[str] = None,
                    min_interval_seconds: int = 30) -> Dict[str, Any]:
         """写入单条记录；短时间重复查询与余额无变化会自动去抖"""
-        with self._lock:
-            if not self._loaded:
-                self.load()
+        with self._lock.hold():
+            self.load_if_stale()
             if self._load_failed:
                 return {"saved": False, "action": "error", "record": None,
                         "reason": "数据加载失败，无法写入"}
@@ -536,11 +556,14 @@ class DataManager:
                         last_parsed = TimeUtils.parse_flexible_time(last.get("time"))
                         new_time = TimeUtils.parse_flexible_time(normalized)
                         if new_time and (last_parsed is None or new_time > last_parsed):
-                            last.update(time=normalized, time_source=time_source,
-                                        source=source, fetched_at=fetched_at,
-                                        query_status=query_status or "time_advanced")
-                            self._db_update_record(last)
+                            updated = dict(last)
+                            updated.update(time=normalized, time_source=time_source,
+                                           source=source, fetched_at=fetched_at,
+                                           query_status=query_status or "time_advanced")
+                            self._db_update_record(updated)
+                            last.update(updated)
                             self._note_db_written()
+                            self._mark_changed()
                             saved = self._write_json()
                             self._last_write_fingerprint[room_id] = (fp, now_dt)
                             return {"saved": saved, "action": "update_time",
@@ -553,6 +576,7 @@ class DataManager:
             history.append(record)
             history.sort(key=lambda x: x["time"])
             self._note_db_written()
+            self._mark_changed()
             saved = self._write_json()
             self._last_write_fingerprint[room_id] = (fp, now_dt)
             return {"saved": saved, "action": "append",
@@ -560,9 +584,8 @@ class DataManager:
 
     def delete_records(self, room_id: str, records: List[Dict]) -> int:
         """按 (时间, 余额) 精确删除记录（数据修复用；同步 SQLite 与 JSON 镜像）"""
-        with self._lock:
-            if not self._loaded:
-                self.load()
+        with self._lock.hold():
+            self.load_if_stale()
             if self._load_failed:
                 return 0
             keys = {(r.get("time"), round(float(r.get("balance", 0)), 4))
@@ -587,6 +610,7 @@ class DataManager:
                 return 0
             self._data[room_id] = keep
             self._note_db_written()
+            self._mark_changed()
             self._write_json()
             return removed
 
@@ -598,28 +622,35 @@ class DataManager:
         return sorted(self._recharges.get(room_id, []), key=lambda x: x["time"])
 
     def add_recharge(self, room_id: str, amount_kwh: float,
-                     time_str: Optional[str] = None, note: str = "") -> Tuple[bool, str]:
-        with self._lock:
-            if not self._loaded:
-                self.load()
+                     time_str: Optional[str] = None, note: str = "",
+                     amount_yuan: Optional[float] = None) -> Tuple[bool, str]:
+        with self._lock.hold():
+            self.load_if_stale()
             if self._load_failed:
                 return False, "数据加载失败，无法写入"
-            amount = float(amount_kwh)
-            if amount <= 0:
-                return False, "充值金额必须大于0"
+            try:
+                amount = float(amount_kwh)
+                paid = float(amount_yuan) if amount_yuan is not None else None
+            except (ValueError, TypeError):
+                return False, "请输入有效的充值电量和付款金额"
+            if not math.isfinite(amount) or round(amount, 2) <= 0:
+                return False, "到账电量最少为 0.01 度"
+            if paid is not None and (not math.isfinite(paid) or round(paid, 2) <= 0):
+                return False, "实际付款最少为 0.01 元"
             t = TimeUtils.normalize_time_str(time_str) if time_str else TimeUtils.now_str()
             if not t:
                 return False, "时间格式错误"
             items = self._recharges.setdefault(room_id, [])
-            if any(abs(x["amount_kwh"] - amount) < 0.01 and x["time"] == t for x in items):
-                return False, "相同时间与金额的充值已存在"
-            rec = {"time": t, "amount_kwh": round(amount, 2), "note": note.strip()}
+            if any(x["time"] == t for x in items):
+                return False, "该时间的充值已存在，请编辑原记录"
+            rec = {"time": t, "amount_kwh": round(amount, 2), "note": note.strip(),
+                   "amount_yuan": round(paid, 2) if paid is not None else None}
             try:
                 conn = self._connect_db()
                 try:
-                    conn.execute("INSERT INTO recharges(room_id, time, amount_kwh, note) "
-                                 "VALUES (?, ?, ?, ?)",
-                                 (room_id, t, rec["amount_kwh"], rec["note"]))
+                    conn.execute("INSERT INTO recharges(room_id, time, amount_kwh, note, amount_yuan) "
+                                 "VALUES (?, ?, ?, ?, ?)",
+                                 (room_id, t, rec["amount_kwh"], rec["note"], rec["amount_yuan"]))
                     conn.commit()
                 finally:
                     conn.close()
@@ -629,12 +660,46 @@ class DataManager:
             items.append(rec)
             items.sort(key=lambda x: x["time"])
             self._note_db_written()
+            self._mark_changed()
             return (True, "已记录充值") if self._write_json() else (False, "充值保存失败（写入失败）")
 
+    def update_recharge(self, room_id: str, time_str: str, *,
+                        amount_yuan: float, note: Optional[str] = None) -> Tuple[bool, str]:
+        """更正真实付款金额，保留原始到账电量与观测余额。"""
+        with self._lock.hold():
+            self.load_if_stale()
+            if self._load_failed:
+                return False, "数据加载失败，无法写入"
+            try:
+                paid = float(amount_yuan)
+            except (ValueError, TypeError):
+                return False, "请输入有效的实际付款金额"
+            if not math.isfinite(paid) or round(paid, 2) <= 0:
+                return False, "实际付款最少为 0.01 元"
+            target = next((x for x in self._recharges.get(room_id, [])
+                           if x["time"] == time_str), None)
+            if target is None:
+                return False, "未找到该充值记录"
+            updated_note = target.get("note", "") if note is None else note.strip()
+            try:
+                conn = self._connect_db()
+                try:
+                    conn.execute("UPDATE recharges SET amount_yuan=?, note=? WHERE room_id=? AND time=?",
+                                 (round(paid, 2), updated_note, room_id, time_str))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except sqlite3.Error as e:
+                logger.error("更正充值失败: %s", e)
+                return False, "更正失败（数据库错误）"
+            target.update(amount_yuan=round(paid, 2), note=updated_note)
+            self._note_db_written()
+            self._mark_changed()
+            return (True, "已更正付款金额") if self._write_json() else (False, "镜像写入失败")
+
     def delete_recharge(self, room_id: str, time_str: str) -> Tuple[bool, str]:
-        with self._lock:
-            if not self._loaded:
-                self.load()
+        with self._lock.hold():
+            self.load_if_stale()
             items = self._recharges.get(room_id, [])
             target = next((x for x in items if x["time"] == time_str), None)
             if target is None:
@@ -652,25 +717,88 @@ class DataManager:
                 return False, "删除失败（数据库错误）"
             items.remove(target)
             self._note_db_written()
+            self._mark_changed()
             return (True, "已删除充值记录") if self._write_json() else (False, "删除失败（写入失败）")
 
     # ── 备份与恢复 ──
+    _sha256=staticmethod(snapshots.sha256)
+    _validated_snapshot=staticmethod(snapshots.validated_snapshot)
+    _backup_sidecar=staticmethod(snapshots.backup_sidecar)
+    _snapshot_payload=staticmethod(snapshots.snapshot_payload)
+    verify_backup=staticmethod(snapshots.verify_backup)
+
     def create_backup(self, backup_dir: str = BACKUP_DIR) -> Optional[str]:
-        with self._lock:
-            if not os.path.exists(self.data_file):
+        with self._lock.hold():
+            if self._load_failed:
+                logger.error("拒绝备份：数据加载失败")
+                return None
+            if not os.path.exists(self.db_file):
                 return None
             os.makedirs(backup_dir, exist_ok=True)
-            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_path = os.path.join(backup_dir, f"power_data_{stamp}.json")
-            # 用 copyfile 而非 copy2：备份文件时间戳应是"备份时刻"，
-            # 否则会被数据文件的修改时间带着走，轮换与界面展示都会被误导
-            shutil.copyfile(self.data_file, backup_path)
-            return backup_path
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            json_path = os.path.join(backup_dir, f"power_data_{stamp}.json")
+            db_path = self._backup_sidecar(json_path, ".db")
+            manifest_path = self._backup_sidecar(json_path, ".manifest.json")
+            source = self._connect_db()
+            try:
+                target = sqlite3.connect(db_path)
+                try:
+                    source.backup(target)
+                    target.commit()
+                finally:
+                    target.close()
+            finally:
+                source.close()
+            try:
+                check = sqlite3.connect(db_path)
+                try:
+                    if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        raise sqlite3.DatabaseError("备份数据库完整性检查失败")
+                finally:
+                    check.close()
+                snapshot = self._snapshot_payload(db_path)
+                mirror = snapshots.mirror_payload(snapshot)
+                write_json_atomic(json_path, mirror)
+                files = {"data.json": os.path.basename(json_path),
+                         "data.db": os.path.basename(db_path)}
+                checksums = {files["data.json"]: self._sha256(json_path),
+                             files["data.db"]: self._sha256(db_path)}
+                if os.path.isfile(self.config_file):
+                    config_path = self._backup_sidecar(json_path, ".config.json")
+                    shutil.copyfile(self.config_file, config_path)
+                    files["config.json"] = os.path.basename(config_path)
+                    checksums[files["config.json"]] = self._sha256(config_path)
+                manifest = {
+                    "format_version": 2,
+                    "created_at": TimeUtils.now_str(),
+                    "files": files,
+                    "sha256": checksums,
+                }
+                write_json_atomic(manifest_path, manifest, indent=2)
+                return json_path
+            except (OSError, sqlite3.Error):
+                for path in (json_path, db_path, manifest_path,
+                             self._backup_sidecar(json_path, ".config.json")):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                raise
+
+    @staticmethod
+    def _remove_backup_family(json_path: str) -> None:
+        for suffix in ("", ".db", ".db-shm", ".db-wal", ".manifest.json", ".config.json"):
+            path = (os.path.splitext(json_path)[0] + suffix) if suffix else json_path
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
 
     def _backup_files(self, backup_dir: str) -> List[str]:
         files = [os.path.join(backup_dir, f) for f in os.listdir(backup_dir)
-                 if f.startswith("power_data_") and f.endswith(".json")]
-        return sorted(files, key=os.path.getmtime, reverse=True)
+                 if f.startswith("power_data_") and f.endswith(".json")
+                 and not f.endswith((".manifest.json", ".config.json"))]
+        return sorted(files, key=os.path.basename, reverse=True)
 
     def prune_backups(self, backup_dir: str = BACKUP_DIR, keep: int = 30) -> int:
         """只保留最近 keep 个备份，返回删除数量"""
@@ -680,7 +808,7 @@ class DataManager:
             removed = 0
             for old in self._backup_files(backup_dir)[max(0, keep):]:
                 try:
-                    os.remove(old)
+                    self._remove_backup_family(old)
                     removed += 1
                 except OSError:
                     pass
@@ -691,9 +819,9 @@ class DataManager:
 
     def maybe_auto_backup(self, backup_dir: str = BACKUP_DIR,
                           min_interval_hours: float = 24.0,
-                          keep: int = 30) -> Optional[str]:
+                          keep: Optional[int] = 30) -> Optional[str]:
         """距上次备份超过 min_interval_hours 才备份一次（供应用启动调用），并轮换旧备份"""
-        with self._lock:
+        with self._lock.hold():
             if not os.path.exists(self.data_file):
                 return None
             try:
@@ -703,10 +831,14 @@ class DataManager:
                         latest_age_h = (time.time()
                                         - os.path.getmtime(files[0])) / 3600.0
                         if latest_age_h < min_interval_hours:
-                            self.prune_backups(backup_dir, keep)
+                            if keep is not None:
+                                self.prune_backups(backup_dir, keep)
                             return None
                 path = self.create_backup(backup_dir)
-                self.prune_backups(backup_dir, keep)
+                if keep is not None:
+                    self.prune_backups(backup_dir, keep)
+                if path:
+                    os.utime(path, None)
                 return path
             except OSError as e:
                 logger.warning("自动备份失败: %s", e)
@@ -728,7 +860,7 @@ class DataManager:
                 try:
                     mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
                     if mtime < cutoff:
-                        os.remove(path)
+                        self._remove_backup_family(path)
                         removed += 1
                 except OSError:
                     pass
@@ -749,31 +881,205 @@ class DataManager:
                 "latest_time": mtime.strftime(TIME_FORMAT_FULL),
                 "latest_ago": TimeUtils.format_ago(mtime)}
 
-    def restore_latest_backup(self, backup_dir: str = BACKUP_DIR) -> Tuple[bool, str]:
-        """恢复最新备份：JSON 数据覆盖内存与 SQLite"""
-        with self._lock:
-            if not os.path.isdir(backup_dir):
-                return False, "备份目录不存在"
-            files = [os.path.join(backup_dir, f) for f in os.listdir(backup_dir)
-                     if f.startswith("power_data_") and f.endswith(".json")]
-            if not files:
-                return False, "未找到可恢复备份"
-            latest = max(files, key=os.path.getmtime)
+    def list_backups(self, backup_dir: str = BACKUP_DIR) -> List[Dict[str, Any]]:
+        backups = []
+        for path in self._backup_files(backup_dir) if os.path.isdir(backup_dir) else []:
+            mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+            valid, detail = self.verify_backup(path)
+            backups.append({"path": path, "name": os.path.basename(path),
+                            "time": mtime.strftime(TIME_FORMAT_FULL),
+                            "valid": valid, "detail": detail})
+        return backups
+
+    def restore_backup(self, json_path: str,
+                       backup_dir: str = BACKUP_DIR) -> Tuple[bool, str]:
+        """从用户选定的一份备份恢复；新版优先使用已校验的 SQLite 快照。"""
+        valid, detail = self.verify_backup(json_path)
+        if not valid:
+            return False, detail
+        if not os.path.isfile(json_path):
+            return False, "备份文件不存在"
+        restore_dir = os.path.join(backup_dir, "before_restore")
+        with self._lock.hold():
             try:
-                with open(latest, "r", encoding="utf-8") as f:
-                    restored = json.load(f)
-                if not isinstance(restored, dict):
-                    return False, "备份文件格式错误"
-            except (OSError, ValueError) as e:
-                return False, f"读取备份失败: {e}"
-            self._recharges = restored.pop("recharges", {}) or {}
-            self._data = restored
-            self._loaded = True
-            self._load_failed = False
-            self._write_all_to_db()
-            self._note_db_written()
-            self._write_json()
-            return True, f"已恢复: {os.path.basename(latest)}"
+                protection_path = self.create_backup(restore_dir)
+            except (OSError, sqlite3.Error) as exc:
+                return False, f"恢复前留底失败，未修改现有数据: {exc}"
+            if not protection_path:
+                return False, "恢复前留底失败，未修改现有数据"
+            config_copy = None
+            config_existed = os.path.isfile(self.config_file)
+            try:
+                with open(json_path, "r", encoding="utf-8") as stream:
+                    restored = json.load(stream)
+                restored_data, restored_recharges = self._validated_snapshot(restored)
+                config_to_restore = None
+                manifest_path = self._backup_sidecar(json_path, ".manifest.json")
+                if os.path.isfile(manifest_path):
+                    with open(manifest_path, "r", encoding="utf-8") as stream:
+                        manifest = json.load(stream)
+                    config_name = (manifest.get("files") or {}).get("config.json")
+                    if config_name:
+                        if os.path.basename(config_name) != config_name:
+                            raise ValueError("备份配置路径无效")
+                        config_to_restore = os.path.join(
+                            os.path.dirname(json_path), config_name)
+                        with open(config_to_restore, "r", encoding="utf-8") as stream:
+                            config = json.load(stream)
+                        if not isinstance(config, dict):
+                            raise ValueError("备份配置格式错误")
+                restore_same_directory = (
+                    os.path.dirname(os.path.abspath(self.data_file)) ==
+                    os.path.dirname(os.path.abspath(self.config_file)))
+                if restore_same_directory:
+                    fd, config_copy = tempfile.mkstemp(
+                        prefix=".restore-config-", suffix=".json",
+                        dir=os.path.dirname(os.path.abspath(self.config_file)))
+                    try:
+                        with os.fdopen(fd, "wb") as stream:
+                            if config_existed:
+                                with open(self.config_file, "rb") as current:
+                                    shutil.copyfileobj(current, stream)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                    except Exception:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        raise
+
+                previous_data = self._data
+                previous_recharges = self._recharges
+                self._data = restored_data
+                self._recharges = restored_recharges
+                try:
+                    self._replace_database(restored_data, restored_recharges)
+                    self._write_json_or_raise()
+                    if config_to_restore and restore_same_directory:
+                        config_bytes = self._read_bytes(config_to_restore)
+                        self._replace_file_bytes(self.config_file, config_bytes)
+                except Exception:
+                    self._data = previous_data
+                    self._recharges = previous_recharges
+                    raise
+
+                self._data = self._sync_from_db()
+                self._last_write_fingerprint.clear()
+                self._loaded = True
+                self._load_failed = False
+                self._note_db_written()
+                self._mark_changed()
+                return True, f"已恢复: {os.path.basename(json_path)}"
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.error("恢复备份失败，开始回滚: %s", exc, exc_info=True)
+                try:
+                    if os.path.isfile(protection_path[:-5] + ".db"):
+                        self._restore_database_file(protection_path[:-5] + ".db")
+                    shutil.copyfile(protection_path, self.data_file)
+                    if config_copy is not None:
+                        if config_existed:
+                            self._replace_file_bytes(
+                                self.config_file, self._read_bytes(config_copy))
+                        elif os.path.isfile(self.config_file):
+                            os.remove(self.config_file)
+                    self.load()
+                    return False, (f"恢复失败，已回滚到恢复前状态；原状态留底: "
+                                   f"{os.path.basename(protection_path)}；原因: {exc}")
+                except (OSError, ValueError, sqlite3.Error) as rollback_error:
+                    logger.critical("恢复回滚失败: %s", rollback_error, exc_info=True)
+                    return False, (f"恢复失败且自动回滚未完成，请使用恢复前留底 "
+                                   f"{protection_path}；原因: {exc}；回滚错误: {rollback_error}")
+            finally:
+                if config_copy:
+                    try:
+                        os.remove(config_copy)
+                    except OSError:
+                        pass
+
+    @staticmethod
+    def _read_bytes(path: str) -> bytes:
+        with open(path, "rb") as stream:
+            return stream.read()
+
+    @staticmethod
+    def _replace_file_bytes(path: str, payload: bytes) -> None:
+        target = os.path.abspath(path)
+        fd, temporary = tempfile.mkstemp(
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            dir=os.path.dirname(target))
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            temporary = ""
+        finally:
+            if temporary:
+                try:
+                    os.remove(temporary)
+                except OSError:
+                    pass
+
+    def _restore_database_file(self, source_path: str) -> None:
+        source = sqlite3.connect(source_path)
+        target = None
+        try:
+            target = sqlite3.connect(self.db_file, timeout=10.0)
+            source.backup(target)
+            target.commit()
+        finally:
+            if target is not None:
+                target.close()
+            source.close()
+
+    def _replace_database(self, data: Dict[str, List[Dict]],
+                          recharges: Dict[str, List[Dict]]) -> None:
+        """在一个 SQLite 事务内替换所有事实数据；提交失败不改变原库。"""
+        conn = sqlite3.connect(self.db_file, timeout=10.0)
+        try:
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.execute("BEGIN IMMEDIATE")
+            for table in ("records", "rooms", "recharges"):
+                conn.execute(f"DELETE FROM {table}")
+            now = TimeUtils.now_str()
+            for room_id, records in data.items():
+                conn.execute(self._INSERT_ROOM, (room_id, now))
+                conn.executemany(self._INSERT_RECORD, [
+                    (room_id, record["time"], record["balance"],
+                     int(record["is_recharge"]), record["source"],
+                     record["time_source"], record["fetched_at"],
+                     record["query_status"]) for record in records])
+            for room_id, records in recharges.items():
+                conn.executemany(
+                    "INSERT INTO recharges(room_id, time, amount_kwh, note, amount_yuan) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(room_id, record["time"], record["amount_kwh"],
+                      record["note"], record["amount_yuan"]) for record in records])
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _write_json_or_raise(self) -> None:
+        payload = {
+            room: [{key: value for key, value in record.items() if key != "id"}
+                   for record in records]
+            for room, records in self._data.items()
+        }
+        payload["recharges"] = self._recharges
+        write_json_atomic(self.data_file, payload)
+
+    def restore_latest_backup(self, backup_dir: str = BACKUP_DIR) -> Tuple[bool, str]:
+        if not os.path.isdir(backup_dir):
+            return False, "备份目录不存在"
+        files = self._backup_files(backup_dir)
+        if not files:
+            return False, "未找到可恢复备份"
+        return self.restore_backup(files[0], backup_dir)
 
     def export_room_csv(self, room_id: str, output_path: str) -> Tuple[bool, str]:
         room_data = self.get_room_data(room_id)

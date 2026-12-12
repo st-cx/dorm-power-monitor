@@ -12,23 +12,25 @@ import json
 import logging
 import os
 import time
+import sqlite3
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
-from .constants import BACKUP_DIR
+from .constants import BACKUP_DIR, DATA_DIR
 from .notify import send_notification
-from .storage import data_manager
+from . import storage
+from .storage import write_json_atomic
 from .timeutils import time_utils
-from .utils import room_utils, file_utils
+from .utils import room_utils
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_STATE_FILE = "auto_query_state.json"
+DEFAULT_STATE_FILE = os.path.join(DATA_DIR, "auto_query_state.json")
 
 
 def default_backup_dir() -> str:
     """备份目录锚定在程序目录（不受启动时工作目录影响）"""
-    return os.path.join(file_utils.get_script_directory(), BACKUP_DIR)
+    return BACKUP_DIR
 
 
 # 网络未就绪类失败（唤醒后网卡尚未连上）值得等待重试；房间号错误等重试无意义
@@ -86,7 +88,7 @@ class FetchSummary:
 def classify_query_status(room_id: str, balance: float, source_time: Optional[str],
                           records: Optional[list] = None) -> str:
     """判定本次查询相对上一条记录的性质"""
-    history = records if records is not None else data_manager.get_room_data(room_id)
+    history = records if records is not None else storage.data_manager.get_room_data(room_id)
     if not history:
         return "initial_record"
     prev = history[-1]
@@ -100,7 +102,7 @@ def classify_query_status(room_id: str, balance: float, source_time: Optional[st
 
 def fetch_room(client, room_id: str, store=None) -> FetchResult:
     """查询单个房间并落库；client 可注入（测试用假客户端）"""
-    store = store or data_manager
+    store = store or storage.data_manager
     try:
         building, room = room_utils.parse_room_id(room_id)
     except ValueError as e:
@@ -127,22 +129,37 @@ def fetch_room(client, room_id: str, store=None) -> FetchResult:
 
     query_status = classify_query_status(room_id, balance, source_time,
                                          records=store.get_room_data(room_id))
-    written = store.add_record(
-        room_id, balance, time_str=source_time, source="api",
-        time_source="api_time" if source_time else "local_time",
-        query_status=query_status)
+    try:
+        written = store.add_record(
+            room_id, balance, time_str=source_time, source="api",
+            time_source="api_time" if source_time else "local_time",
+            query_status=query_status)
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("读数写入失败: %s", exc)
+        return FetchResult(room_id, False, message="本地数据保存失败，请检查磁盘或访问权限",
+                           query_status="storage_failed", write_action="error")
+    if written.get("action") == "error":
+        return FetchResult(room_id, False, message=written.get("reason", "保存读数失败"),
+                           query_status="storage_failed", write_action="error")
+    if written.get("action") in ("append", "update_time") and written.get("saved") is False:
+        message += "（数据库已保存，JSON 镜像待更新）"
     return FetchResult(room_id, True, balance=balance, message=message,
                        query_status=query_status,
                        write_action=written.get("action", "none"))
 
 
 def fetch_rooms(client, rooms: List[str], store=None,
-                on_result: Optional[Callable[[FetchResult], None]] = None) -> FetchSummary:
+                on_result: Optional[Callable[[FetchResult], None]] = None,
+                history_file: Optional[str] = None,
+                trigger: str = "manual") -> FetchSummary:
     """批量查询；on_result 可用于逐条打日志"""
     summary = FetchSummary()
     for room_id in rooms:
         result = fetch_room(client, room_id, store=store)
         summary.results.append(result)
+        if history_file:
+            from .query_history import append_history
+            append_history(result, history_file, trigger=trigger)
         if on_result:
             on_result(result)
     return summary
@@ -150,7 +167,7 @@ def fetch_rooms(client, rooms: List[str], store=None,
 
 def resolve_rooms(cfg: dict, store=None, override: Optional[str] = None) -> List[str]:
     """查询目标房间：命令行指定 > 已登记房间 > 配置默认房间"""
-    store = store or data_manager
+    store = store or storage.data_manager
     if override:
         return [room_utils.normalize_room_id(override)]
     rooms = list(store.list_rooms())
@@ -173,9 +190,9 @@ def maybe_auto_backup(cfg: dict, store=None, backup_dir: Optional[str] = None,
     只有备份数量超过 30 份时才会真正删除旧文件。
     """
     log = logger_ or logger
-    store = store or data_manager
+    store = store or storage.data_manager
     target = backup_dir or default_backup_dir()
-    path = store.maybe_auto_backup(target, min_interval_hours=BACKUP_INTERVAL_HOURS)
+    path = store.maybe_auto_backup(target, min_interval_hours=BACKUP_INTERVAL_HOURS, keep=None)
     try:
         keep_days = float(cfg.get("auto_backup_days", DEFAULT_BACKUP_KEEP_DAYS)
                           or DEFAULT_BACKUP_KEEP_DAYS)
@@ -224,8 +241,7 @@ class NotifyThrottle:
         if not self._dirty:
             return
         try:
-            with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump(self._state, f, ensure_ascii=False, indent=2)
+            write_json_atomic(self.state_file, self._state, indent=2)
             self._dirty = False
         except OSError as e:
             logger.warning("写入通知状态失败: %s", e)
@@ -245,10 +261,12 @@ def notify_if_low(result: FetchResult, cfg: dict, throttle: NotifyThrottle) -> b
         return False
     price = cfg.get("price_per_kwh")
     cost = f" (约¥{result.balance * float(price):.2f})" if price else ""
-    send_notification(
+    delivered = send_notification(
         f"⚡ 低电量提醒 - {result.room_id}",
         f"剩余 {result.balance:.1f} 度{cost}\n低于阈值 {threshold:.0f} 度，请及时充值",
         cfg.get("notify_webhook"), cfg.get("notify_email"))
+    if not delivered:
+        return False
     throttle.mark(result.room_id)
     return True
 
@@ -258,25 +276,28 @@ def run_fetch_once(cfg: dict, client, *, store=None, state_file: str = DEFAULT_S
                    backup: bool = True, rooms: Optional[List[str]] = None,
                    backup_dir: Optional[str] = None, retry_delay: float = 60.0,
                    logger_: Optional[logging.Logger] = None,
-                   on_result: Optional[Callable[[FetchResult], None]] = None) -> FetchSummary:
+                   on_result: Optional[Callable[[FetchResult], None]] = None,
+                   history_file: Optional[str] = None) -> FetchSummary:
     """后台任务的完整一轮：查全部房间 → 低电量提醒 → 自动备份
 
     机器刚从休眠唤醒时网络往往还没就绪，全部房间都因网络问题失败时等待
     retry_delay 秒再重试一次（0 表示不重试）。
     """
-    store = store or data_manager
+    store = store or storage.data_manager
     log = logger_ or logger
     if rooms is None:
         rooms = resolve_rooms(cfg, store=store)
     if not rooms:
         log.warning("没有可查询的房间（配置与数据均为空）")
-    summary = fetch_rooms(client, rooms, store=store, on_result=on_result)
+    summary = fetch_rooms(client, rooms, store=store, on_result=on_result,
+                          history_file=history_file, trigger="background")
 
     if retry_delay > 0 and summary.total and summary.ok_count == 0 \
             and all(_is_network_error(r.message) for r in summary.failures):
         log.warning("全部房间因网络问题失败，%.0f 秒后重试一次", retry_delay)
         time.sleep(retry_delay)
-        retry = fetch_rooms(client, rooms, store=store, on_result=on_result)
+        retry = fetch_rooms(client, rooms, store=store, on_result=on_result,
+                            history_file=history_file, trigger="background_retry")
         log.info("重试结果：成功 %d/%d", retry.ok_count, retry.total)
         summary = retry
 
@@ -295,3 +316,16 @@ def run_fetch_once(cfg: dict, client, *, store=None, state_file: str = DEFAULT_S
         except Exception as e:
             log.warning("自动备份失败: %s", e)
     return summary
+
+
+def run_silent() -> int:
+    """静默模式：不创建界面，直接抓取一轮（等价于后台任务，供计划任务调用）"""
+    from .api import APIClient
+    from .constants import DEFAULT_API_URL, QUERY_HISTORY_FILE
+    from .storage import config_manager
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    cfg = config_manager.load()
+    client = APIClient(str(cfg.get("api_url") or DEFAULT_API_URL), timeout=10.0)
+    summary = run_fetch_once(cfg, client, history_file=QUERY_HISTORY_FILE)
+    return 0 if summary.ok_count else 1

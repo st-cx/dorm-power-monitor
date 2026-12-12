@@ -1,5 +1,6 @@
 """学校电费查询 API 客户端"""
 
+import math
 import logging
 from typing import Dict, Optional, Tuple
 
@@ -24,6 +25,9 @@ class APIClient:
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         }
+        # 批量查询房间时复用 TCP 连接，减少重复握手耗时。
+        self.session = requests.Session()
+        self.session.headers.update(self.headers)
 
     @staticmethod
     def _extract_server_time(data_field: Dict) -> Optional[str]:
@@ -39,8 +43,8 @@ class APIClient:
         """查询余额，返回 (成功, 余额, 消息, 服务器时间)"""
         try:
             data = {"userTypeID": API_USER_TYPE_ID, "building": building, "room": room}
-            response = requests.post(
-                self.api_url, headers=self.headers, data=data, timeout=self.timeout)
+            response = self.session.post(
+                self.api_url, data=data, timeout=self.timeout)
             if not response.encoding:
                 response.encoding = response.apparent_encoding
 
@@ -52,19 +56,23 @@ class APIClient:
             except ValueError:
                 return False, 0, "API返回格式错误", None
 
+            if not isinstance(result, dict):
+                return False, 0, "接口响应格式错误", None
             if not result.get("success", True):
                 return False, 0, f"接口返回失败: {result.get('message', 'unknown')}", None
 
             data_field = result.get("data", {})
-            if not data_field or API_FIELD_RESAMP not in data_field:
+            if not isinstance(data_field, dict) or API_FIELD_RESAMP not in data_field:
                 return False, 0, "API返回空数据或缺少字段", None
 
             balance_raw = data_field.get(API_FIELD_RESAMP)
-            if balance_raw is None:
+            if balance_raw is None or isinstance(balance_raw, bool):
                 return False, 0, "API返回空数据", None
 
             try:
                 balance = float(balance_raw)
+                if not math.isfinite(balance):
+                    return False, 0, "余额不是有效数值", None
                 if balance < 0:
                     return False, 0, f"余额数据异常（负值: {balance}）", None
                 source_time = self._extract_server_time(data_field)

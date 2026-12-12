@@ -51,7 +51,7 @@ class TestDailyAggregation(unittest.TestCase):
                    rec("2026-09-02 10:00:00", 90.0),
                    rec("2026-09-03 10:00:00", 500.0),
                    rec("2026-09-04 10:00:00", 490.0)]
-        dates = [d["date"] for d in ConsumptionAnalyzer.daily_breakdown(records)]
+        dates = [d["date"] for d in ConsumptionAnalyzer.daily_breakdown(records, days=0)]
         self.assertNotIn("2026-09-03", dates)
         self.assertIn("2026-09-02", dates)
         self.assertIn("2026-09-04", dates)
@@ -94,22 +94,16 @@ class TestConsumptionAnalyzer(unittest.TestCase):
         self.assertEqual(result["total_days"], 1)
 
     def test_week_over_week_change(self):
-        """与星期几无关：以本周一 0 点为锚点构造数据"""
-        now = datetime.datetime.now()
-        week_start = (now - datetime.timedelta(days=now.weekday())).replace(
-            hour=0, minute=0, second=0, microsecond=0)
-        fmt = "%Y-%m-%d %H:%M:%S"
-        records = [
-            rec((week_start - datetime.timedelta(days=7) + datetime.timedelta(hours=9)).strftime(fmt), 200.0),
-            rec((week_start - datetime.timedelta(days=6) + datetime.timedelta(hours=9)).strftime(fmt), 190.0),
-            rec((week_start + datetime.timedelta(hours=1)).strftime(fmt), 180.0),
-            rec((week_start + datetime.timedelta(hours=25)).strftime(fmt), 165.0),
-        ]
-        wow = ConsumptionAnalyzer.week_over_week(records)
-        self.assertEqual(wow["last_week"], 10.0)     # 200 -> 190
-        self.assertEqual(wow["this_week"], 25.0)     # 190 -> 180 -> 165
-        self.assertEqual(wow["change_pct"], 150.0)
-        self.assertEqual(wow["trend"], "up")
+        today = datetime.date(2026, 11, 16)
+        first = today - datetime.timedelta(days=15)
+        records, balance = [], 200
+        for i in range(15):
+            balance -= 1 if i <= 7 else 2
+            records.append(rec(str(first + datetime.timedelta(days=i)), balance))
+        result = ConsumptionAnalyzer.week_over_week(records, today=today)
+        self.assertEqual((result["last_week"], result["this_week"]), (7, 14))
+        self.assertEqual(result["change_pct"], 100.0)
+        self.assertIsNone(ConsumptionAnalyzer.week_over_week(records[1:], today=today)["change_pct"])
 
     def test_week_over_week_without_last_week(self):
         records = [rec("2026-01-01 10:00:00", 100.0),

@@ -5,9 +5,12 @@
 """
 
 import os
+import smtplib
 import sys
 import unittest
 from unittest import mock
+
+import requests
 
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT not in sys.path:
@@ -106,6 +109,82 @@ class TestSendEmail(unittest.TestCase):
                 raise RuntimeError("认证失败")
         with mock.patch.object(notify.smtplib, "SMTP_SSL", Boom):
             self.assertFalse(send_email(EMAIL_OK, "t", "b"))
+
+    def test_auth_failure_has_safe_actionable_reason(self):
+        class AuthRejected(FakeSMTP):
+            def login(self, user, password):
+                raise smtplib.SMTPAuthenticationError(
+                    535, b"authentication failed: authcode")
+        with mock.patch.object(notify.smtplib, "SMTP_SSL", AuthRejected):
+            ok, reason = notify.send_email_result(EMAIL_OK, "t", "secret-body")
+        self.assertFalse(ok)
+        self.assertIn("认证失败", reason)
+        self.assertIn("授权码", reason)
+        self.assertNotIn("authcode", reason)
+        self.assertNotIn("secret-body", reason)
+
+    def test_timeout_has_safe_reason(self):
+        with mock.patch.object(notify.smtplib, "SMTP_SSL",
+                               side_effect=TimeoutError("secret-timeout")):
+            ok, reason = notify.send_email_result(EMAIL_OK, "t", "b")
+        self.assertFalse(ok)
+        self.assertIn("超时", reason)
+        self.assertNotIn("secret-timeout", reason)
+
+    def test_partial_recipient_refusal_is_not_success(self):
+        class PartiallyRefused(FakeSMTP):
+            def sendmail(self, from_addr, to_addrs, body):
+                return {"roommate@163.com": (550, b"rejected")}
+        with mock.patch.object(notify.smtplib, "SMTP_SSL", PartiallyRefused):
+            ok, reason = notify.send_email_result(EMAIL_OK, "t", "b")
+        self.assertFalse(ok)
+        self.assertIn("1 个收件地址", reason)
+
+
+class TestWebhookResults(unittest.TestCase):
+    @staticmethod
+    def response(status=200, payload=None):
+        response = mock.Mock(status_code=status)
+        response.json.return_value = payload if payload is not None else {"code": 0}
+        if status >= 400:
+            response.raise_for_status.side_effect = requests.HTTPError("private-url")
+        else:
+            response.raise_for_status.return_value = None
+        return response
+
+    def test_serverchan_success_and_rejection(self):
+        config = {"enabled": True, "type": "serverchan", "key": "private-key"}
+        with mock.patch.object(notify.requests, "post", return_value=self.response()) as post:
+            self.assertEqual(notify.send_webhook_result(config, "t", "m"),
+                             (True, "手机推送已发送"))
+            self.assertEqual(post.call_args.kwargs["timeout"], 10)
+        with mock.patch.object(notify.requests, "post",
+                               return_value=self.response(payload={"code": 40001})):
+            ok, reason = notify.send_webhook_result(config, "t", "m")
+        self.assertFalse(ok)
+        self.assertIn("拒绝", reason)
+        self.assertNotIn("private-key", reason)
+
+    def test_custom_http_error_and_timeout(self):
+        config = {"enabled": True, "type": "custom", "url": "https://example.com/private"}
+        with mock.patch.object(notify.requests, "post", return_value=self.response(503)):
+            ok, reason = notify.send_webhook_result(config, "t", "m")
+        self.assertFalse(ok)
+        self.assertIn("HTTP 503", reason)
+        with mock.patch.object(notify.requests, "post",
+                               side_effect=requests.Timeout("private-url")):
+            ok, reason = notify.send_webhook_result(config, "t", "m")
+        self.assertFalse(ok)
+        self.assertIn("超时", reason)
+        self.assertNotIn("private-url", reason)
+
+    def test_disabled_or_unknown_type_does_not_send(self):
+        with mock.patch.object(notify.requests, "post") as post:
+            self.assertFalse(notify.send_webhook({"enabled": False}, "t", "m"))
+            ok, _ = notify.send_webhook_result(
+                {"enabled": True, "type": "unknown"}, "t", "m")
+            self.assertFalse(ok)
+            post.assert_not_called()
 
 
 class TestWiring(unittest.TestCase):

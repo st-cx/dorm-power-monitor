@@ -7,11 +7,17 @@ config.json
 
 # 运行时数据（用户数据，由程序自身管理，不入版本库）
 power_data.db
+power_data.db.lock
+power_data.db-wal
+power_data.db-shm
 power_data.json
 backup/
 auto_query.log
 auto_query.log.old
 auto_query_state.json
+query_history.json
+query_history.json.lock
+state-test.json
 error.log
 
 # Python
@@ -32,3 +38,8 @@ desktop.ini
 export_*.csv
 report_*.xlsx
 report_*.html
+
+# 本地回归测试临时目录及验证输出（可能包含真实房间号）
+tests/.tmp/
+tests/*-results.txt
+tests/reported-bugs-*.txt

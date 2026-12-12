@@ -67,7 +67,7 @@ def main() -> int:
     parser.add_argument("--force", action="store_true", help="覆盖已存在的演示数据")
     args = parser.parse_args()
 
-    existing = [f for f in ("power_data.json", "power_data.db")
+    existing = [f for f in (data_manager.data_file, data_manager.db_file)
                 if os.path.exists(f)]
     if existing and not args.force:
         print("[中止] 已存在 %s，如需重新生成请加 --force" % "、".join(existing))

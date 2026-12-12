@@ -46,7 +46,7 @@ class TestTrendGuard(unittest.TestCase):
                       recharge_at=20, recharge_amount=100.0)
         result = self.predictor.predict_days_left(recs, 600.0, 0.67)
         self.assertNotIn(result["engine"], ("ARIMA", "LinearRegression"))
-        self.assertLess(result["days_left"], 999)
+        self.assertIsNone(result["days_left"])
 
     def test_steady_decline_gives_sane_days(self):
         recs = series(40, start=500.0, per_day=10.0)
@@ -84,7 +84,8 @@ class TestTrendGuard(unittest.TestCase):
         result = self.predictor.predict_days_left(
             [{"time": "2026-09-10 12:00:00", "balance": 50.0}], 50.0, 0.67)
         self.assertEqual(result["engine"], "Fallback")
-        self.assertEqual(result["confidence"], 0.1)
+        self.assertIsNone(result["days_left"])
+        self.assertEqual(result["confidence"], 0.0)
 
     def test_result_shape_is_stable(self):
         recs = series(30, start=400.0, per_day=9.0)

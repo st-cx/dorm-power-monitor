@@ -9,8 +9,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from .constants import (MIN_DATA_POINTS_FOR_PREDICTION, PREDICTION_HISTORY_LIMIT,
-                        PREDICTION_DAYS_AHEAD, DEFAULT_PRICE_PER_KWH,
-                        FALLBACK_DAILY_KWH)
+                        PREDICTION_DAYS_AHEAD, DEFAULT_PRICE_PER_KWH)
 from .analysis import rate_estimate
 from .timeutils import time_utils
 
@@ -129,7 +128,7 @@ class PowerPredictor:
             if slope >= -MIN_TREND_SLOPE:
                 # 预测趋势持平或上升（例如序列里混入充值跳变/长期空置），
                 # 此时算不出可信的耗尽时间，交给线性回归/简单平均
-                logger.info("ARIMA 趋势不可用（斜率 %.4f 度/天），改用其他引擎", slope)
+                logger.debug("ARIMA 趋势不可用（斜率 %.4f 度/天），改用其他引擎", slope)
                 return None
             days_left = current_balance / abs(slope)
         else:
@@ -152,7 +151,8 @@ class PowerPredictor:
         if len(times) < 2:
             return None
 
-        X = np.array(times).reshape(-1, 1)
+        elapsed_days = (np.array(times) - times[-1]) / 86400.0
+        X = elapsed_days.reshape(-1, 1)
         y = np.array(balances)
         reg = LinearRegression().fit(X, y)
         slope = reg.coef_[0]
@@ -165,15 +165,14 @@ class PowerPredictor:
 
         if slope >= -MIN_TREND_SLOPE:
             # 同上：回归斜率不足以支撑"多久用完"的推算，交给简单平均
-            logger.info("线性回归趋势不可用（斜率 %.4f 度/天），改用其他引擎", slope)
+            logger.debug("线性回归趋势不可用（斜率 %.4f 度/天），改用其他引擎", slope)
             return None
-        time_to_zero = (0 - reg.intercept_) / slope
-        days_left = max(0.0, min((time_to_zero - times[-1]) / 86400, 999))
+        days_left = current_balance / abs(slope)
 
         last_date = datetime.datetime.fromtimestamp(times[-1])
         forecast_data = [
             (last_date + datetime.timedelta(days=i),
-             max(0.0, slope * (times[-1] + i * 86400) + reg.intercept_))
+             max(0.0, current_balance + slope * i))
             for i in range(1, PREDICTION_DAYS_AHEAD + 1)]
 
         return self._enrich_result(days_left, "LinearRegression", confidence,
@@ -183,6 +182,8 @@ class PowerPredictor:
     def _simple_average(self, data: List[Dict], current_balance: float,
                         price_per_kwh: float) -> Dict:
         daily_avg = self._daily_avg(data)
+        if not daily_avg:
+            return self._enrich_result(None, "Fallback", 0.0, "缺少可用日均", None, current_balance, price_per_kwh)
         days_left = current_balance / daily_avg
 
         forecast_data = None
@@ -202,7 +203,7 @@ class PowerPredictor:
                   reason: str, price_per_kwh: float) -> Dict:
         if len(data) >= 2:
             return self._simple_average(data, current_balance, price_per_kwh)
-        return self._enrich_result(999.0, "Fallback", 0.1, reason, None,
+        return self._enrich_result(None, "Fallback", 0.0, reason, None,
                                    current_balance, price_per_kwh)
 
     # ── 辅助 ──
@@ -211,19 +212,19 @@ class PowerPredictor:
                        price_per_kwh: float) -> Dict:
         """附加金额预测字段（所有引擎统一输出结构）"""
         daily_avg_kwh = (current_balance / days_left
-                         if 0 < days_left < 999 else 10.0)
-        est_monthly_kwh = round(daily_avg_kwh * 30, 1)
-        est_monthly_cost = round(est_monthly_kwh * price_per_kwh, 1)
-        est_14d_kwh = round(daily_avg_kwh * 14, 1)
-        est_14d_cost = round(est_14d_kwh * price_per_kwh, 1)
+                         if days_left is not None and days_left > 0 else None)
+        est_monthly_kwh = round(daily_avg_kwh * 30, 1) if daily_avg_kwh is not None else None
+        est_monthly_cost = round(est_monthly_kwh * price_per_kwh, 1) if est_monthly_kwh is not None else None
+        est_14d_kwh = round(daily_avg_kwh * 14, 1) if daily_avg_kwh is not None else None
+        est_14d_cost = round(est_14d_kwh * price_per_kwh, 1) if est_14d_kwh is not None else None
 
         return {
-            "days_left": max(0.0, min(days_left, 999)),
+            "days_left": max(0.0, days_left) if days_left is not None else None,
             "engine": engine,
             "confidence": round(confidence, 2),
             "confidence_note": note,
             "forecast_data": forecast_data,
-            "daily_avg_kwh": round(daily_avg_kwh, 2),
+            "daily_avg_kwh": round(daily_avg_kwh, 2) if daily_avg_kwh is not None else None,
             "est_monthly_kwh": est_monthly_kwh,
             "est_monthly_cost": est_monthly_cost,
             "est_14d_kwh": est_14d_kwh,
@@ -233,18 +234,19 @@ class PowerPredictor:
     @staticmethod
     def _daily_avg(data: List[Dict]) -> float:
         """日均消耗：与主卡片同口径（充值感知 + 优先短跨度，避免长断层稀释速率）"""
-        est = rate_estimate(data, [])
-        return est["occupied_avg"] or FALLBACK_DAILY_KWH
+        last = time_utils.parse_flexible_time(data[-1].get("time")) if data else None
+        est = rate_estimate(data, [], today=last.date() if last else None)
+        return est["occupied_avg"]
 
     @classmethod
     def _days_left_by_avg(cls, data: List[Dict], current_balance: float) -> float:
         avg = cls._daily_avg(data)
-        return current_balance / avg if avg > 0 else 999
+        return current_balance / avg if avg else None
 
     @staticmethod
     def _cache_key(data: List[Dict], balance: float, price: float) -> str:
         key = {
-            "last": data[-10:] if len(data) >= 10 else data,
+            "window": [(r.get("time"), r.get("balance")) for r in data[-PREDICTION_HISTORY_LIMIT:]],
             "balance": round(balance, 2),
             "count": len(data),
             "price": price,

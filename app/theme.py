@@ -1,81 +1,87 @@
-"""主题系统：深色/浅色配色表 + 系统外观检测"""
+"""Semantic colors for the desktop, exported charts and status indicators."""
 
 import logging
 
 logger = logging.getLogger(__name__)
 
-# 状态卡片/进度条使用的饱和色（深色底白字，两种主题通用）
-CARD_COLORS = {
-    "card_bal": "#2C3E50",
-    "card_days": "#27AE60",
-    "card_cost": "#8E44AD",
-    "card_pred": "#E67E22",
-}
-BAR_GREEN, BAR_ORANGE, BAR_RED = "#27AE60", "#F39C12", "#E74C3C"
-
-DARK = {
-    "mode": "dark",
-    "bg": "#1a1a1a",            # 窗口背景
-    "card_bg": "#2b2b2b",       # 卡片/面板背景
-    "row_bg": "#1f1f1f",        # 列表行背景
-    "text": "#dddddd",          # 主文字
-    "text_secondary": "#aaaaaa",
-    "text_muted": "#888888",
-    "accent": "#00d2d3",
-    "chart_line": "#00d2d3",
-    "chart_fill": "#00d2d3",
-    "chart_pred": "#E67E22",
-    "chart_bar": "#3498db",
-    "chart_bar_hi": "#e74c3c",
-    "chart_text": "white",
-    "grid": "#2b2b2b",
-    "axis_line": "#7fb3ff",     # 网页更新时间竖线
-    "axis_line2": "#f39c12",    # 本地查询时间竖线
-    "tooltip_bg": "#1a1a1a",
-}
-
-LIGHT = {
-    "mode": "light",
-    "bg": "#f2f3f5",
-    "card_bg": "#ffffff",
-    "row_bg": "#ffffff",
-    "text": "#2b2b2b",
-    "text_secondary": "#555555",
-    "text_muted": "#888888",
-    "accent": "#008a8b",
-    "chart_line": "#008a8b",
-    "chart_fill": "#8fdcdd",
-    "chart_pred": "#c96a12",
-    "chart_bar": "#2f7fc1",
-    "chart_bar_hi": "#d64541",
-    "chart_text": "#333333",
-    "grid": "#dddddd",
-    "axis_line": "#4a7fc1",
-    "axis_line2": "#c98a12",
-    "tooltip_bg": "#ffffff",
-}
-
+DARK = dict(
+    mode="dark",
+    bg="#0E151D",
+    rail="#121C26",
+    card_bg="#18232F",
+    row_bg="#1E2D3B",
+    surface="#243544",
+    border="#293946",
+    text="#F2F7FB",
+    text_secondary="#B9C8D6",
+    text_muted="#92A8BB",
+    accent="#60E6C2",
+    on_accent="#092C26",
+    hover="#80F1D2",
+    active="#153D3A",
+    warning="#FFC078",
+    danger="#FF8E89",
+    blue="#89BFFF",
+    hero="#123C39",
+    hero_text="#F2FFFA",
+    hero_muted="#A3D5C8",
+    hero_pop="#80F4C6",
+    chart_line="#55DFBC",
+    chart_fill="#44D9B0",
+    chart_pred="#FFBA70",
+    chart_bar="#6AABF6",
+    chart_bar_hi="#FFB268",
+    chart_text="#A6BCCE",
+    grid="#324452",
+    tooltip_bg="#263949",
+)
+LIGHT = dict(
+    mode="light",
+    bg="#F1F5F8",
+    rail="#FBFDFE",
+    card_bg="#FFFFFF",
+    row_bg="#F2F6F9",
+    surface="#E5EDF3",
+    border="#DCE5EC",
+    text="#132B37",
+    text_secondary="#455D6C",
+    text_muted="#546F80",
+    accent="#007663",
+    on_accent="#FFFFFF",
+    hover="#006452",
+    active="#DDF5EC",
+    warning="#A75208",
+    danger="#BD393F",
+    blue="#2162B6",
+    hero="#123C39",
+    hero_text="#F2FFFA",
+    hero_muted="#A3D5C8",
+    hero_pop="#80F4C6",
+    chart_line="#008C73",
+    chart_fill="#26BB94",
+    chart_pred="#C76B13",
+    chart_bar="#4686DA",
+    chart_bar_hi="#D47F2F",
+    chart_text="#557080",
+    grid="#D9E3E9",
+    tooltip_bg="#F7FBFF",
+)
 THEMES = {"dark": DARK, "light": LIGHT}
 
 
-def _windows_system_theme() -> str:
-    """读取 Windows 应用外观设置（1=浅色 0=深色）"""
+def _windows_system_theme():
     try:
         import winreg
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-        winreg.CloseKey(key)
-        return "light" if value == 1 else "dark"
-    except Exception as e:
-        logger.debug("读取系统主题失败: %s", e)
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return "light" if value else "dark"
+    except (OSError, ImportError):
         return "dark"
 
 
 def get_theme(mode: str) -> dict:
-    """按配置返回配色表；system 模式解析为当前系统外观"""
-    m = (mode or "dark").strip().lower()
-    if m == "system":
-        m = _windows_system_theme()
-    return dict(THEMES.get(m, DARK))
+    mode = (mode or "dark").strip().lower()
+    return dict(THEMES.get(_windows_system_theme() if mode == "system" else mode, DARK))

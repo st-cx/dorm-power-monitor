@@ -9,9 +9,9 @@ class AnalysisResult:
     """一次完整分析的结果，UI 直接消费"""
 
     current: float
-    daily_avg: float
+    daily_avg: Optional[float]
     standby: Optional[float]       # 空置基线（待机功耗），无空置期数据时为 None
-    days_left: float
+    days_left: Optional[float]
     risk_color: str
 
     # 历史与趋势
@@ -21,9 +21,7 @@ class AnalysisResult:
     history_vals: list = field(default_factory=list)
 
     # 预测
-    predicted_days: Optional[float] = None
     prediction_engine: Optional[str] = None
-    prediction_confidence: Optional[float] = None
     forecast_data: Optional[List] = None
     prediction_confidence_note: str = ""
 
@@ -64,3 +62,6 @@ class AnalysisResult:
 
     # 充值账本
     confirmed_recharges: float = 0.0      # 已确认充值累计(度)
+    confirmed_recharge_yuan: float = 0.0  # 有实际付款凭据的金额，不按当前电价倒推
+    recharge_unknown_payments: int = 0
+    daily_history: list = field(default_factory=list)

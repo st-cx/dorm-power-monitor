@@ -6,11 +6,13 @@
       校历+疑似充值 / 主题+通知 / 托盘组件 / GUI无头渲染+主题重建
 所有写入操作走临时目录，不触碰真实数据；全部检查通过返回退出码 0。
 """
+import atexit
 import ast
 import glob
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,13 +23,35 @@ PY = sys.executable
 RESULTS = []
 
 
+# UI operations persist chart preferences. Use an isolated profile for every child.
+profile = tempfile.TemporaryDirectory(prefix="power-verification-")
+atexit.register(profile.cleanup)
+source_db = os.path.join(PROJECT, "power_data.db")
+if os.path.exists(source_db):
+    from pathlib import Path
+    source = sqlite3.connect(Path(source_db).as_uri() + "?mode=ro", uri=True)
+    target = sqlite3.connect(os.path.join(profile.name, "power_data.db"))
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+else:
+    subprocess.run([PY, os.path.join(PROJECT, "make_demo_data.py")], check=True,
+                   env=dict(os.environ, DORM_POWER_DATA_DIR=profile.name))
+with open(os.path.join(profile.name, "config.json"), "w", encoding="utf-8") as stream:
+    json.dump({"chart_type": "line", "notify_enabled": False, "minimize_to_tray": False,
+               "auto_query_interval_hours": 0}, stream)
+
+
 def check(name, cond, detail=""):
     RESULTS.append((name, bool(cond), detail))
     print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f"  -- {detail}" if detail else ""))
 
 
 def run(code, cwd=PROJECT):
-    return subprocess.run([PY, "-c", code], capture_output=True, text=True, cwd=cwd)
+    env = dict(os.environ, DORM_POWER_DATA_DIR=profile.name if cwd == PROJECT else cwd)
+    return subprocess.run([PY, "-c", code], capture_output=True, text=True, cwd=cwd, env=env)
 
 
 # ── 1. 语法 ──
@@ -62,7 +86,7 @@ dumper = (
     "sys.path.insert(0, r'{base}')\n"
     "{imp}\n"
     "core = PowerCore()\n"
-    "core.current_room = core.config.get('default_room')\n"
+    "core.current_room = core.list_rooms()[0]\n"
     "r = core.analyze(use_cache=False)\n"
     "print(json.dumps(dict(\n"
     " current=r.current, standby=r.standby, total_recharge=r.total_recharge,\n"
@@ -128,7 +152,7 @@ code5 = (
     "expdir = tempfile.mkdtemp(prefix='hermes-verify-v12-exp-')\n"
     "FileUtils.get_export_directory = staticmethod(lambda sub='': expdir)\n"
     "core = core_mod.PowerCore()\n"
-    "core.current_room = core.config.get('default_room')\n"
+    "core.current_room = core.list_rooms()[0]\n"
     "ok_csv, p_csv = core.export_csv()\n"
     "ok_xls, p_xls = core.export_excel()\n"
     "dm = DataManager(os.path.join(expdir, 'synth.json'))\n"
@@ -239,10 +263,10 @@ code8 = (
     "app.update_idletasks()\n"
     "ok = (app.card_balance.lbl_value.cget('text') == exp_bal\n"
     "      and app.card_cost.lbl_value.cget('text') == exp_cost\n"
-    "      and app.core.current_room in app.lbl_room.cget('text')\n"
-    "      and (('假期' in app.card_days.lbl_unit.cget('text')) == exp_holiday)\n"
+    "      and app.core.current_room == app.room_select.get()\n"
+    "      and (app.card_rate.lbl_value.cget('text') == (f'{res.daily_avg:.2f}' if res.daily_avg else '—'))\n"
     "      and '人均' in app.budget_label.cget('text')\n"
-    "      and len(app.compare_frame.winfo_children()) >= 2)\n"
+    "      )\n"
     "app.on_range_changed('30天')\n"
     "ok = ok and app._chart_range_days == 30\n"
     "app.on_range_changed('全部')\n"
@@ -254,6 +278,7 @@ code8 = (
     "app.update_idletasks()\n"
     "ok = ok and app.t['mode'] == 'light'\n"
     "ok = ok and app.card_balance.lbl_value.cget('text') == exp_bal\n"
+    "app.tabview.set('🏠 对比'); app._on_tab_changed()\n"
     "ok = ok and len(app.compare_frame.winfo_children()) >= 2\n"
     "app.quit_app()\n"
     "print('GUI-OK' if ok else 'GUI-FAIL')" % PROJECT)
@@ -287,7 +312,7 @@ code9 = (
     "ok_sync = hasattr(app, '_poll_background_updates') and app.core.refresh_from_disk() is False\n"
     "app._update_tray_status(None)          # 无托盘图标时不应抛异常\n"
     "app._update_tray_status(app.core.analyze())\n"
-    "ok_backup_text = '最近备份' in app._backup_text(app.core.backup_status())\n"
+    "ok_backup_text = 'count' in app.core.backup_status()\n"
     "ok_silent_headless = callable(_run_silent)\n"
     "app._poll_background_updates()         # 手动跑一轮同步检查\n"
     "app._stop_sync_poll()\n"

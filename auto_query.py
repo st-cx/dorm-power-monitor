@@ -17,19 +17,13 @@ import logging
 import os
 import sys
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# config.json / power_data.json / power_data.db 均为相对路径，必须先切到软件目录
-os.chdir(BASE_DIR)
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
-
 from app.api import APIClient                       # noqa: E402
-from app.constants import DEFAULT_API_URL           # noqa: E402
+from app.constants import DATA_DIR, DEFAULT_API_URL, QUERY_HISTORY_FILE  # noqa: E402
 from app.service import run_fetch_once              # noqa: E402
 from app.storage import config_manager              # noqa: E402
 
-LOG_FILE = os.path.join(BASE_DIR, "auto_query.log")
-STATE_FILE = os.path.join(BASE_DIR, "auto_query_state.json")
+LOG_FILE = os.path.join(DATA_DIR, "auto_query.log")
+STATE_FILE = os.path.join(DATA_DIR, "auto_query_state.json")
 LOG_MAX_BYTES = 512 * 1024
 
 
@@ -71,6 +65,7 @@ def main() -> int:
     summary = run_fetch_once(
         cfg, client, state_file=STATE_FILE, notify=not args.no_notify,
         rooms=rooms, retry_delay=args.retry_delay, logger_=logger,
+        history_file=QUERY_HISTORY_FILE,
         on_result=lambda r: logger.info(
             "%s %s", r.room_id,
             f"余额={r.balance:.2f} 状态={r.query_status} 写入={r.write_action}"
